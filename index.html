@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ECHO</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#04060f;}
+  canvas{display:block;cursor:none;}
+  #vignette{position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(ellipse at center, transparent 52%, rgba(0,0,12,0.6) 100%);}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+<script>
+'use strict';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+let vw = innerWidth, vh = innerHeight;
+
+function resize(){
+  vw = innerWidth; vh = innerHeight;
+  canvas.width = vw * dpr; canvas.height = vh * dpr;
+  canvas.style.width = vw + 'px'; canvas.style.height = vh + 'px';
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- state ----------
+const GRACE = 1.5;          // seconds a new echo is harmless
+const HIT_DIST = 15;        // player vs echo collision distance
+const COLLECT_DIST = 26;    // generous orb pickup
+
+let state = 'menu';         // menu | playing | dead
+let mouse = {x: vw/2, y: vh/2};
+let player = {x: vw/2, y: vh/2, trail: []};
+let ghosts = [];
+let particles = [];
+let floaters = [];
+let segment = [];           // recorded path since last orb
+let orb = null;
+let score = 0;
+let newBest = false;
+let deathAt = 0;
+let shake = 0;
+let muted = false;
+let t = 0, last = performance.now();
+
+let best = 0;
+try { best = parseInt(localStorage.getItem('echo_best') || '0', 10) || 0; } catch(e){}
+
+const STARS = Array.from({length:150}, () => ({
+  x: Math.random(), y: Math.random(),
+  r: Math.random()*1.4 + 0.3,
+  p: Math.random()*Math.PI*2,
+  s: Math.random()*1.5 + 0.4
+}));
+
+// ---------- audio ----------
+let actx = null;
+function ensureAudio(){
+  if(!actx){
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if(AC) actx = new AC();
+  }
+  if(actx && actx.state === 'suspended') actx.resume();
+}
+function tone(freq, dur, type, vol, delay=0, sweepTo=null){
+  if(muted || !actx) return;
+  const t0 = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t0);
+  if(sweepTo) o.frequency.exponentialRampToValueAtTime(sweepTo, t0 + dur);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  o.connect(g); g.connect(actx.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const SCALE = [523.25, 587.33, 659.25, 783.99, 880.0]; // C major pentatonic
+function collectSound(s){
+  const mult = [1, 1.5, 2][Math.floor(s/5) % 3];
+  const f = SCALE[s % 5] * mult;
+  tone(f, 0.18, 'sine', 0.22);
+  tone(f*2, 0.28, 'sine', 0.07, 0.05);
+}
+function deathSound(){
+  tone(440, 0.7, 'sawtooth', 0.22, 0, 55);
+  tone(70, 0.8, 'sine', 0.3, 0, 28);
+}
+
+// ---------- entities ----------
+class Ghost{
+  constructor(path, speed){
+    this.path = path;
+    this.idx = 0; this.dir = 1;
+    this.speed = speed;
+    this.age = 0;
+    this.hue = 320 + Math.random()*30;
+    this.trail = [];
+    this.x = path[0].x; this.y = path[0].y;
+  }
+  update(dt){
+    this.age += dt;
+    const n = this.path.length;
+    if(n > 1){
+      this.idx += this.dir * this.speed * dt * 60;
+      if(this.idx >= n-1){ this.idx = n-1; this.dir = -1; }
+      if(this.idx <= 0){ this.idx = 0; this.dir = 1; }
+      const i0 = Math.floor(this.idx);
+      const i1 = Math.min(i0+1, n-1);
+      const f = this.idx - i0;
+      this.x = this.path[i0].x + (this.path[i1].x - this.path[i0].x)*f;
+      this.y = this.path[i0].y + (this.path[i1].y - this.path[i0].y)*f;
+    }
+    this.trail.push({x:this.x, y:this.y});
+    if(this.trail.length > 16) this.trail.shift();
+  }
+}
+
+function burst(x, y, hue, n, power){
+  for(let i=0;i<n;i++){
+    const a = Math.random()*Math.PI*2;
+    const v = (0.25 + Math.random()*0.75) * power;
+    particles.push({
+      x, y,
+      vx: Math.cos(a)*v, vy: Math.sin(a)*v,
+      life: 0.5 + Math.random()*0.7,
+      maxLife: 1.2,
+      r: 1 + Math.random()*2.5,
+      hue: hue + (Math.random()*30 - 15)
+    });
+  }
+}
+
+function spawnOrb(){
+  const m = 70;
+  let pick = null;
+  for(let tries=0; tries<60; tries++){
+    const x = m + Math.random()*(vw - 2*m);
+    const y = m + Math.random()*(vh - 2*m);
+    if(Math.hypot(x-player.x, y-player.y) < Math.min(vw,vh)*0.3) continue;
+    pick = {x, y};
+    let dg = Infinity;
+    for(const g of ghosts) dg = Math.min(dg, Math.hypot(x-g.x, y-g.y));
+    if(dg > 110) break;
+  }
+  orb = pick || {x: vw/2, y: vh/2};
+  orb.born = t;
+}
+
+function collect(){
+  score++;
+  collectSound(score);
+  burst(orb.x, orb.y, 48, 26, 260);
+  floaters.push({x: orb.x, y: orb.y, life: 1, txt: '+1'});
+  if(segment.length >= 8){
+    ghosts.push(new Ghost(segment, 1 + Math.min((score-1)*0.02, 0.8)));
+    tone(180, 0.3, 'triangle', 0.1, 0.1, 70);
+  }
+  segment = [{x: player.x, y: player.y}];
+  shake = Math.min(shake + 5, 14);
+  spawnOrb();
+}
+
+function die(){
+  state = 'dead';
+  deathAt = performance.now();
+  newBest = score > best;
+  if(newBest){
+    best = score;
+    try { localStorage.setItem('echo_best', String(best)); } catch(e){}
+  }
+  burst(player.x, player.y, 190, 50, 420);
+  burst(player.x, player.y, 320, 30, 300);
+  shake = 26;
+  deathSound();
+}
+
+function start(){
+  score = 0; newBest = false;
+  ghosts = []; particles = []; floaters = [];
+  player.x = mouse.x; player.y = mouse.y;
+  player.trail = [];
+  segment = [{x: player.x, y: player.y}];
+  spawnOrb();
+  tone(SCALE[0], 0.2, 'sine', 0.15);
+  state = 'playing';
+}
+
+// ---------- input ----------
+addEventListener('pointermove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener('pointerdown', () => {
+  ensureAudio();
+  if(state === 'menu') start();
+  else if(state === 'dead' && performance.now() - deathAt > 600) start();
+});
+addEventListener('keydown', e => {
+  if(e.key === 'm' || e.key === 'M') muted = !muted;
+});
+
+// ---------- drawing helpers ----------
+function glowDot(x, y, r, hue, intensity){
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r*5);
+  g.addColorStop(0, `hsla(${hue},100%,95%,${0.9*intensity})`);
+  g.addColorStop(0.25, `hsla(${hue},100%,65%,${0.55*intensity})`);
+  g.addColorStop(1, `hsla(${hue},100%,50%,0)`);
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r*5, 0, 7); ctx.fill();
+  ctx.fillStyle = `hsla(${hue},100%,97%,${intensity})`;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+function drawTrail(trail, hue, baseAlpha, width){
+  ctx.lineCap = 'round';
+  for(let i=1;i<trail.length;i++){
+    const a = i/trail.length;
+    ctx.strokeStyle = `hsla(${hue},100%,65%,${a*baseAlpha})`;
+    ctx.lineWidth = a*width;
+    ctx.beginPath();
+    ctx.moveTo(trail[i-1].x, trail[i-1].y);
+    ctx.lineTo(trail[i].x, trail[i].y);
+    ctx.stroke();
+  }
+}
+function uiText(txt, x, y, size, alpha, weight, color){
+  ctx.font = `${weight||200} ${size}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color || `rgba(255,255,255,${alpha})`;
+  ctx.fillText(txt, x, y);
+}
+
+// ---------- main loop ----------
+function frame(ts){
+  const dt = Math.min((ts - last)/1000, 0.05);
+  last = ts;
+  t = ts/1000;
+
+  // --- update ---
+  const k = 1 - Math.exp(-12*dt); // framerate-independent smoothing
+  player.x += (mouse.x - player.x)*k;
+  player.y += (mouse.y - player.y)*k;
+  player.trail.push({x: player.x, y: player.y});
+  if(player.trail.length > 22) player.trail.shift();
+
+  if(state === 'playing'){
+    segment.push({x: player.x, y: player.y});
+    if(segment.length > 2400) segment.shift();
+
+    if(Math.hypot(player.x-orb.x, player.y-orb.y) < COLLECT_DIST) collect();
+
+    for(const g of ghosts){
+      g.update(dt);
+      if(g.age > GRACE && Math.hypot(player.x-g.x, player.y-g.y) < HIT_DIST){
+        die();
+        break;
+      }
+    }
+  }
+
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.life -= dt;
+    if(p.life <= 0){ particles.splice(i,1); continue; }
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    const fr = Math.pow(0.5, dt*3);
+    p.vx *= fr; p.vy *= fr;
+  }
+  for(let i=floaters.length-1;i>=0;i--){
+    const f = floaters[i];
+    f.life -= dt*1.2;
+    f.y -= 45*dt;
+    if(f.life <= 0) floaters.splice(i,1);
+  }
+  shake *= Math.exp(-6*dt);
+
+  // --- render ---
+  const sx = (Math.random()*2-1)*shake, sy = (Math.random()*2-1)*shake;
+  ctx.setTransform(dpr, 0, 0, dpr, sx*dpr, sy*dpr);
+
+  const bg = ctx.createLinearGradient(0, 0, 0, vh);
+  bg.addColorStop(0, '#070b18');
+  bg.addColorStop(1, '#03040a');
+  ctx.fillStyle = bg;
+  ctx.fillRect(-60, -60, vw+120, vh+120);
+
+  for(const s of STARS){
+    const a = 0.12 + 0.3*Math.abs(Math.sin(t*s.s + s.p));
+    ctx.fillStyle = `rgba(200,220,255,${a})`;
+    ctx.beginPath(); ctx.arc(s.x*vw, s.y*vh, s.r, 0, 7); ctx.fill();
+  }
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  if(orb && state !== 'menu'){
+    const pulse = 1 + 0.18*Math.sin((t - orb.born)*5);
+    glowDot(orb.x, orb.y, 9*pulse, 48, 0.95);
+  }
+
+  for(const g of ghosts){
+    let alpha = 1;
+    if(g.age < GRACE) alpha = (Math.sin(g.age*22) > 0 ? 0.45 : 0.12);
+    drawTrail(g.trail, g.hue, 0.4*alpha, 6);
+    glowDot(g.x, g.y, 6.5, g.hue, alpha);
+  }
+
+  if(state !== 'dead'){
+    const hue = 188 + Math.sin(t*0.8)*14;
+    drawTrail(player.trail, hue, 0.5, 8);
+    glowDot(player.x, player.y, 7, hue, 1);
+  }
+
+  for(const p of particles){
+    const a = Math.max(p.life / p.maxLife, 0);
+    ctx.fillStyle = `hsla(${p.hue},100%,70%,${a})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill();
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+
+  for(const f of floaters){
+    uiText(f.txt, f.x, f.y, 22, Math.max(f.life,0)*0.9, 300, `rgba(255,220,130,${Math.max(f.life,0)})`);
+  }
+
+  // --- UI ---
+  if(state === 'playing'){
+    uiText(String(score), vw/2, 86, 64, 0.85, 100);
+    if(best > 0) uiText('best ' + best, vw/2, 116, 15, 0.35, 300);
+    if(score === 0) uiText('collect the golden light', vw/2, vh - 56, 17, 0.5 + 0.2*Math.sin(t*3), 300);
+    else if(score === 1 && ghosts.length && ghosts[0].age < 4)
+      uiText('that red echo is replaying your path. never touch your past.', vw/2, vh - 56, 17, 0.65, 300);
+  }
+  else if(state === 'menu'){
+    ctx.save();
+    ctx.shadowColor = 'rgba(80,220,255,0.8)';
+    ctx.shadowBlur = 38;
+    uiText('E C H O', vw/2, vh*0.34, 92, 0.95, 100);
+    ctx.restore();
+    uiText('outrun your past lives', vw/2, vh*0.34 + 44, 19, 0.55, 300);
+    uiText('glide with your trackpad. collect the golden light.', vw/2, vh*0.52, 17, 0.6, 300);
+    uiText('every light you take spawns an echo of the exact path you flew.', vw/2, vh*0.52 + 30, 17, 0.6, 300);
+    uiText('touch an echo and it is over.', vw/2, vh*0.52 + 60, 17, 0.6, 300);
+    uiText('click to begin', vw/2, vh*0.74, 21, 0.5 + 0.35*Math.sin(t*3), 300, `rgba(120,230,255,${0.55 + 0.35*Math.sin(t*3)})`);
+    if(best > 0) uiText('best ' + best, vw/2, vh*0.74 + 34, 15, 0.4, 300);
+  }
+  else if(state === 'dead'){
+    ctx.fillStyle = 'rgba(2,3,10,0.55)';
+    ctx.fillRect(-60, -60, vw+120, vh+120);
+    uiText('SCORE', vw/2, vh*0.38, 22, 0.5, 300);
+    uiText(String(score), vw/2, vh*0.38 + 86, 96, 0.95, 100);
+    if(newBest){
+      uiText('new best', vw/2, vh*0.38 + 128, 20, 0.9, 400, 'rgba(255,215,120,0.95)');
+    } else if(best > 0){
+      uiText('best ' + best, vw/2, vh*0.38 + 128, 17, 0.45, 300);
+    }
+    if(performance.now() - deathAt > 600){
+      uiText('click to run again', vw/2, vh*0.66, 20, 0.5, 300, `rgba(120,230,255,${0.55 + 0.35*Math.sin(t*3)})`);
+    }
+  }
+
+  uiText(muted ? 'muted (M)' : 'M to mute', 64, vh - 22, 12, 0.25, 300);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
